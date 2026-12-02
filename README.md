@@ -9,6 +9,10 @@ Companion plugin for [Tabby Terminal](https://tabby.sh/) and the `pi` coding age
   - Works seamlessly across WSL and POSIX/Windows shells using the exact `cwd` and session file reported by `pi`.
   - Normal `pi` quit clears the pending resume state so closed sessions are not relaunched.
   - Typing into the recovered shell before the auto-resume triggers cancels it immediately.
+- **Duplicate with `pi` & Smart Duplicate (`Ctrl-Shift-D`)**:
+  - Inserts **Duplicate with pi** directly below **Duplicate** in the tab header context menu when the tab's focused terminal is running `pi`, cloning the tab (preserving its profile/WSL/SSH environment and recorded `pi` working directory) and launching a fresh `pi` session once the shell is ready.
+  - Binds `Ctrl-Shift-D` (clearing the default `split-bottom` binding) to **Duplicate tab (smart)**: launches a fresh `pi` session when the focused terminal is running `pi`, or performs a regular tab duplicate otherwise.
+  - Typing into the new shell before auto-launch triggers cancels it immediately.
 - **Send Ctrl+Enter (`CSI 13;5u`)** (`Ctrl-Enter` by default):
   - Forwards `Ctrl+Enter` as `\x1b[13;5u` (Kitty keyboard protocol) to the focused terminal pane, enabling multiline vs. submit distinction in `pi` TUI extensions (e.g., `smart-enter`).
   - Customizable or removable anytime in **Settings → Hotkeys → Send Ctrl+Enter (CSI 13;5u)**.

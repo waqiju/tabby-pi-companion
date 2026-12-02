@@ -23,6 +23,10 @@ export interface PiResumeState {
     sessionId?: string
 }
 
+export interface PiLaunchRequest {
+    cwd?: string
+}
+
 export type ParsedOscPayload =
     | { action: 'start'; state: PiResumeState }
     | { action: 'clear' }
@@ -117,6 +121,20 @@ export function buildResumeCommand(state: PiResumeState): string {
     return `cd /d "${cwd}" && pi --session "${session}"\r`
 }
 
+/**
+ * Builds the shell command used to launch a fresh pi session in a duplicated tab.
+ */
+export function buildLaunchCommand(req: PiLaunchRequest): string {
+    const cwd = req.cwd?.trim()
+    if (!cwd) {
+        return 'pi\r'
+    }
+    if (cwd.startsWith('/')) {
+        return ` cd '${escapePosixSingleQuoted(cwd)}' && pi\r`
+    }
+    return `cd /d "${escapeWindowsDoubleQuoted(cwd)}" && pi\r`
+}
+
 function isTerminalControlReply(data: Buffer | string): boolean {
     if (typeof data === 'string') {
         return data.length > 0 && data.charCodeAt(0) === 0x1b
@@ -130,6 +148,7 @@ function isTerminalControlReply(data: Buffer | string): boolean {
 @Injectable()
 export class PiResumeStore {
     private states = new WeakMap<BaseTabComponent, PiResumeState>()
+    private pendingDuplicateLaunches = new WeakMap<BaseTabComponent, PiLaunchRequest>()
     private logger: Logger
 
     constructor(log: LogService) {
@@ -146,6 +165,14 @@ export class PiResumeStore {
 
     clear(tab: BaseTabComponent): void {
         this.states.delete(tab)
+    }
+
+    markForDuplicateLaunch(tab: BaseTabComponent, req: PiLaunchRequest): void {
+        this.pendingDuplicateLaunches.set(tab, req)
+    }
+
+    clearDuplicateLaunch(tab: BaseTabComponent): void {
+        this.pendingDuplicateLaunches.delete(tab)
     }
 
     patchTabRecovery(tabRecovery: TabRecoveryService): void {
@@ -167,6 +194,12 @@ export class PiResumeStore {
                     (token as any).piResume = state
                     this.logger.debug('Saved piResume into recovery token', state)
                 }
+            } else if (token && !options?.includeState) {
+                const launch = this.pendingDuplicateLaunches.get(tab)
+                if (launch) {
+                    (token as any).piLaunch = launch
+                    this.logger.info('Attached piLaunch into duplicate token', launch)
+                }
             }
             return token
         }
@@ -175,11 +208,18 @@ export class PiResumeStore {
         tabRecovery.recoverTab = async (token: RecoveryToken) => {
             const tabParams = await origRecoverTab(token)
             const piResume = (token as any)?.piResume
+            const piLaunch = (token as any)?.piLaunch
             if (tabParams && piResume && typeof piResume === 'object') {
                 this.logger.info('Restoring piResume from recovery token', piResume)
                 tabParams.inputs = {
                     ...(tabParams.inputs ?? {}),
                     __piResume: piResume,
+                }
+            } else if (tabParams && piLaunch && typeof piLaunch === 'object') {
+                this.logger.info('Restoring piLaunch from duplicate token', piLaunch)
+                tabParams.inputs = {
+                    ...(tabParams.inputs ?? {}),
+                    __piLaunch: piLaunch,
                 }
             }
             return tabParams
@@ -276,29 +316,35 @@ export class PiResumeTerminalDecorator extends TerminalDecorator {
             terminal.frontendReady$.subscribe(() => registerOsc()),
         )
 
-        // Part B: Auto-resume on recovered tab.
-        const pending: PiResumeState | undefined = (terminal as any).__piResume
+        // Part B: Auto-resume on recovered tab, or auto-launch pi on duplicated tab.
+        const pendingResume: PiResumeState | undefined = (terminal as any).__piResume
         delete (terminal as any).__piResume
+        const pendingLaunch: PiLaunchRequest | undefined = (terminal as any).__piLaunch
+        delete (terminal as any).__piLaunch
 
-        if (pending && this.config.store?.piCompanion?.autoResume !== false) {
+        if (pendingResume && this.config.store?.piCompanion?.autoResume !== false) {
             // Preserve state immediately in case Tabby is terminated again before pi emits OSC.
-            this.store.set(terminal, pending)
-            this.logger.info('Scheduled pi auto-resume for recovered tab', pending)
-            this.scheduleResume(terminal, pending, cleanup)
+            this.store.set(terminal, pendingResume)
+            this.logger.info('Scheduled pi auto-resume for recovered tab', pendingResume)
+            this.scheduleCommand(terminal, buildResumeCommand(pendingResume), cleanup, 'auto-resume')
+        } else if (pendingLaunch) {
+            this.logger.info('Scheduled pi launch for duplicated tab', pendingLaunch)
+            this.scheduleCommand(terminal, buildLaunchCommand(pendingLaunch), cleanup, 'duplicate-with-pi')
         }
     }
 
-    private scheduleResume(
+    private scheduleCommand(
         terminal: BaseTerminalTabComponent<any>,
-        pending: PiResumeState,
+        command: string,
         cleanup: AttachmentCleanup,
+        reasonLabel: string,
     ): void {
         let fired = false
         let sessionSub: Subscription | null = null
         let outputSub: Subscription | null = null
         let inputSub: Subscription | null = null
 
-        const clearResumeTimersAndSubs = () => {
+        const clearCommandTimersAndSubs = () => {
             cleanup.timers.forEach(t => clearTimeout(t))
             cleanup.timers = []
             sessionSub?.unsubscribe()
@@ -309,32 +355,31 @@ export class PiResumeTerminalDecorator extends TerminalDecorator {
             inputSub = null
         }
 
-        const fireResume = () => {
+        const fireCommand = () => {
             if (fired || cleanup.cancelled) {
                 return
             }
             fired = true
-            clearResumeTimersAndSubs()
-            const cmd = buildResumeCommand(pending)
-            this.logger.info('Sending pi resume command', cmd.trim())
+            clearCommandTimersAndSubs()
+            this.logger.info(`Sending pi ${reasonLabel} command`, command.trim())
             if (typeof terminal.sendInput === 'function') {
-                terminal.sendInput(cmd)
+                terminal.sendInput(command)
             }
         }
 
-        const cancelResume = () => {
+        const cancelCommand = () => {
             if (fired) {
                 return
             }
             fired = true
-            clearResumeTimersAndSubs()
-            this.logger.info('Cancelled pi auto-resume due to user input')
+            clearCommandTimersAndSubs()
+            this.logger.info(`Cancelled pi ${reasonLabel} due to user input`)
         }
 
-        // Cancel auto-resume on actual user typing, ignoring ESC-prefixed terminal query replies.
+        // Cancel pending command injection on actual user typing, ignoring ESC-prefixed terminal query replies.
         inputSub = terminal.input$.subscribe((data) => {
             if (!isTerminalControlReply(data)) {
-                cancelResume()
+                cancelCommand()
             }
         })
         cleanup.subscriptions.push(inputSub)
@@ -345,7 +390,7 @@ export class PiResumeTerminalDecorator extends TerminalDecorator {
             }
 
             // Fallback timer in case shell prompt emits nothing within 3.5s.
-            const fallbackTimer = setTimeout(fireResume, FALLBACK_DELAY_MS)
+            const fallbackTimer = setTimeout(fireCommand, FALLBACK_DELAY_MS)
             cleanup.timers.push(fallbackTimer)
 
             let outputTriggered = false
@@ -355,7 +400,7 @@ export class PiResumeTerminalDecorator extends TerminalDecorator {
                 }
                 if (chunk && chunk.length > 0) {
                     outputTriggered = true
-                    const settleTimer = setTimeout(fireResume, OUTPUT_SETTLE_MS)
+                    const settleTimer = setTimeout(fireCommand, OUTPUT_SETTLE_MS)
                     cleanup.timers.push(settleTimer)
                 }
             })
