@@ -66,3 +66,12 @@ const dstExtension = path.join(piExtensionsDir, 'tabby-resume.ts')
 fs.mkdirSync(piExtensionsDir, { recursive: true })
 fs.copyFileSync(srcExtension, dstExtension)
 console.log(`Deployed pi extension -> ${dstExtension}`)
+
+// Deploy SSH shell integration to ~/.pi/agent/tabby-ssh-integration.sh
+const piAgentDir = path.dirname(piExtensionsDir)
+const srcShellIntegration = path.join(projectRoot, 'shell', 'tabby-ssh-integration.sh')
+const dstShellIntegration = path.join(piAgentDir, 'tabby-ssh-integration.sh')
+
+fs.mkdirSync(piAgentDir, { recursive: true })
+fs.copyFileSync(srcShellIntegration, dstShellIntegration)
+console.log(`Deployed SSH shell integration -> ${dstShellIntegration}`)

@@ -6,7 +6,7 @@ const STARTUP_DELAY_MS = 350;
 const MAX_COMPACT_B64_LEN = 200;
 
 function isTabbyCompanionActive(): boolean {
-  if (process.env.TABBY_PI_COMPANION !== "1") {
+  if (process.env.TABBY_PI_COMPANION !== "1" && process.env.LC_TABBY_PI_COMPANION !== "1") {
     return false;
   }
   // Avoid polluting tmux/screen titles when nested inside a Tabby tab.

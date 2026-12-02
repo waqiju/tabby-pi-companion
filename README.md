@@ -4,13 +4,14 @@ Companion plugin for [Tabby Terminal](https://tabby.sh/) and the `pi` coding age
 
 ## Features
 
-- **Auto-Resume `pi` Sessions on Tab Recovery**:
+- **Auto-Resume `pi` & SSH Sessions on Tab Recovery**:
   - When a `pi` TUI session is active in a terminal tab and Tabby exits or restarts (or crashes), Tabby automatically runs `cd <cwd> && pi --session <sessionFile>` after recovering the tab.
+  - When an interactive `ssh` session (including multi-hop nested SSH) is opened from a local shell using `shell/tabby-ssh-integration.sh`, Tabby records the local `cwd`, SSH arguments, remote `cwd`, and any remote `pi` session (`LC_TABBY_PI_COMPANION=1`), restoring the full chain (`local cd` → `ssh` → `remote cd` → `pi --session`) on recovery.
   - Works seamlessly across WSL and POSIX/Windows shells using the exact `cwd` and session file reported by `pi`.
-  - Normal `pi` quit clears the pending resume state so closed sessions are not relaunched.
+  - Normal `pi` quit or `ssh` exit clears the pending resume state so closed sessions are not relaunched.
   - Typing into the recovered shell before the auto-resume triggers cancels it immediately.
-- **Duplicate with `pi` & Smart Duplicate (`Ctrl-Shift-D`)**:
-  - Inserts **Duplicate with pi** directly below **Duplicate** in the tab header context menu when the tab's focused terminal is running `pi`, cloning the tab (preserving its profile/WSL/SSH environment and recorded `pi` working directory) and launching a fresh `pi` session once the shell is ready.
+- **Duplicate with `pi` / SSH & Smart Duplicate (`Ctrl-Shift-D`)**:
+  - Inserts **Duplicate with pi** (or **Duplicate SSH** when in an SSH shell without `pi`) directly below **Duplicate** in the tab header context menu, cloning the tab and reconnecting SSH / launching a fresh `pi` session in the recorded working directory.
   - Binds `Ctrl-Shift-D` (clearing the default `split-bottom` binding) to **Duplicate tab (smart)**: launches a fresh `pi` session when the focused terminal is running `pi`, or performs a regular tab duplicate otherwise.
   - Typing into the new shell before auto-launch triggers cancels it immediately.
 - **Send Ctrl+Enter (`CSI 13;5u`)** (`Ctrl-Enter` by default):

@@ -12,6 +12,7 @@ import {
 import { BaseTerminalTabComponent, TerminalDecorator } from 'tabby-terminal'
 
 export const OSC_TITLE_PREFIX = '__PI_RESUME__:'
+export const SSH_OSC_TITLE_PREFIX = '__TABBY_SSH__:'
 const PATCHED_FLAG = Symbol('piCompanionRecoveryPatched')
 const OUTPUT_SETTLE_MS = 600
 const FALLBACK_DELAY_MS = 3500
@@ -23,54 +24,122 @@ export interface PiResumeState {
     sessionId?: string
 }
 
+export interface SshHopState {
+    localCwd: string
+    args: string[]
+    remoteCwd?: string
+}
+
+export interface SshResumeState {
+    v: 1
+    hops: SshHopState[]
+}
+
 export interface PiLaunchRequest {
     cwd?: string
+    ssh?: SshResumeState
+    launchPi?: boolean
 }
 
 export type ParsedOscPayload =
     | { action: 'start'; state: PiResumeState }
     | { action: 'clear' }
+    | { action: 'ssh_push'; hop: SshHopState }
+    | { action: 'ssh_pop' }
+    | { action: 'ssh_clear' }
+    | { action: 'ssh_cwd'; cwd: string }
     | null
 
-function decodeBase64State(b64: string): ParsedOscPayload {
+function decodeBase64Json(b64: string): Record<string, any> | null {
     if (!b64) {
         return null
     }
     try {
         const jsonStr = Buffer.from(b64, 'base64').toString('utf8')
         const parsed = JSON.parse(jsonStr)
-        if (!parsed || typeof parsed !== 'object') {
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
             return null
         }
-        const cwd = typeof parsed.c === 'string' ? parsed.c : parsed.cwd
-        const sessionFile = typeof parsed.f === 'string' ? parsed.f : parsed.sessionFile
-        const sessionId = typeof parsed.i === 'string' ? parsed.i : parsed.sessionId
-
-        if (typeof cwd !== 'string' || cwd.length === 0) {
-            return null
-        }
-        const hasFile = typeof sessionFile === 'string' && sessionFile.length > 0
-        const hasId = typeof sessionId === 'string' && sessionId.length > 0
-        if (!hasFile && !hasId) {
-            return null
-        }
-        return {
-            action: 'start',
-            state: {
-                v: 1,
-                cwd,
-                ...(hasFile ? { sessionFile } : {}),
-                ...(hasId ? { sessionId } : {}),
-            },
-        }
+        return parsed as Record<string, any>
     } catch {
         return null
     }
 }
 
+function decodeBase64State(b64: string): ParsedOscPayload {
+    const parsed = decodeBase64Json(b64)
+    if (!parsed) {
+        return null
+    }
+    const cwd = typeof parsed.c === 'string' ? parsed.c : parsed.cwd
+    const sessionFile = typeof parsed.f === 'string' ? parsed.f : parsed.sessionFile
+    const sessionId = typeof parsed.i === 'string' ? parsed.i : parsed.sessionId
+
+    if (typeof cwd !== 'string' || cwd.length === 0) {
+        return null
+    }
+    const hasFile = typeof sessionFile === 'string' && sessionFile.length > 0
+    const hasId = typeof sessionId === 'string' && sessionId.length > 0
+    if (!hasFile && !hasId) {
+        return null
+    }
+    return {
+        action: 'start',
+        state: {
+            v: 1,
+            cwd,
+            ...(hasFile ? { sessionFile } : {}),
+            ...(hasId ? { sessionId } : {}),
+        },
+    }
+}
+
+function decodeBase64SshPush(b64: string): ParsedOscPayload {
+    const parsed = decodeBase64Json(b64)
+    if (!parsed) {
+        return null
+    }
+    const localCwd = typeof parsed.c === 'string' ? parsed.c : parsed.localCwd
+    const rawArgs = Array.isArray(parsed.a) ? parsed.a : parsed.args
+    if (
+        typeof localCwd !== 'string' ||
+        localCwd.length === 0 ||
+        !Array.isArray(rawArgs) ||
+        rawArgs.length === 0 ||
+        !rawArgs.every((item) => typeof item === 'string' && item.length > 0)
+    ) {
+        return null
+    }
+    const remoteCwd = typeof parsed.r === 'string'
+        ? parsed.r
+        : typeof parsed.remoteCwd === 'string'
+            ? parsed.remoteCwd
+            : undefined
+    return {
+        action: 'ssh_push',
+        hop: {
+            localCwd,
+            args: [...rawArgs],
+            ...(remoteCwd ? { remoteCwd } : {}),
+        },
+    }
+}
+
+function decodeBase64SshCwd(b64: string): ParsedOscPayload {
+    const parsed = decodeBase64Json(b64)
+    if (!parsed) {
+        return null
+    }
+    const cwd = typeof parsed.c === 'string' ? parsed.c : parsed.cwd
+    if (typeof cwd !== 'string' || cwd.length === 0) {
+        return null
+    }
+    return { action: 'ssh_cwd', cwd }
+}
+
 /**
- * Parses an OSC payload emitted by the pi tabby-resume extension.
- * Supports both OSC 0/2 (__PI_RESUME__:...) and legacy OSC 7770 (pi-resume;...).
+ * Parses an OSC payload emitted by the pi tabby-resume extension or SSH shell integration.
+ * Supports OSC 0/2 (__PI_RESUME__:..., __TABBY_SSH__:...) and legacy OSC 7770 (pi-resume;...).
  */
 export function parseOscPayload(data: string): ParsedOscPayload {
     if (!data || typeof data !== 'string') {
@@ -87,6 +156,23 @@ export function parseOscPayload(data: string): ParsedOscPayload {
     if (data.startsWith(legacyStartPrefix)) {
         return decodeBase64State(data.slice(legacyStartPrefix.length))
     }
+
+    if (data.startsWith(SSH_OSC_TITLE_PREFIX)) {
+        const rest = data.slice(SSH_OSC_TITLE_PREFIX.length)
+        if (rest === 'pop') {
+            return { action: 'ssh_pop' }
+        }
+        if (rest === 'clear') {
+            return { action: 'ssh_clear' }
+        }
+        if (rest.startsWith('push:')) {
+            return decodeBase64SshPush(rest.slice('push:'.length))
+        }
+        if (rest.startsWith('cwd:')) {
+            return decodeBase64SshCwd(rest.slice('cwd:'.length))
+        }
+    }
+
     return null
 }
 
@@ -98,10 +184,71 @@ function escapeWindowsDoubleQuoted(value: string): string {
     return value.replace(/"/g, '\\"')
 }
 
+export function cloneSshState(ssh: SshResumeState | undefined): SshResumeState | undefined {
+    if (!ssh || !Array.isArray(ssh.hops) || ssh.hops.length === 0) {
+        return undefined
+    }
+    return {
+        v: 1,
+        hops: ssh.hops.map((hop) => ({
+            localCwd: hop.localCwd,
+            args: [...hop.args],
+            ...(hop.remoteCwd ? { remoteCwd: hop.remoteCwd } : {}),
+        })),
+    }
+}
+
 /**
- * Builds the shell command used to restore a pi session in its original directory.
+ * Wraps an innermost remote command in 1 or more nested POSIX `ssh` hops,
+ * returning the command to send into the local Tabby shell.
  */
-export function buildResumeCommand(state: PiResumeState): string {
+function wrapSshHopsCommand(hops: SshHopState[], innermostCmd: string): string {
+    let inner = innermostCmd
+    for (let i = hops.length - 1; i >= 0; i--) {
+        const hop = hops[i]
+        const escapedArgs = hop.args.map((arg) => `'${escapePosixSingleQuoted(arg)}'`).join(' ')
+        const sshCmd = inner
+            ? `LC_TABBY_PI_COMPANION=1 command ssh -t -o SendEnv=LC_TABBY_PI_COMPANION ${escapedArgs} '${escapePosixSingleQuoted(inner)}'`
+            : `LC_TABBY_PI_COMPANION=1 command ssh -o SendEnv=LC_TABBY_PI_COMPANION ${escapedArgs}`
+        const cdPrefix = hop.localCwd
+            ? `cd '${escapePosixSingleQuoted(hop.localCwd)}' 2>/dev/null; `
+            : ''
+        if (i > 0) {
+            inner = `${cdPrefix}{ ${sshCmd}; printf '\\033]0;__TABBY_SSH__:pop\\007'; }; exec "\${SHELL:-/bin/bash}" -l`
+        } else {
+            return ` ${cdPrefix}{ ${sshCmd}; printf '\\033]0;__TABBY_SSH__:clear\\007'; }\r`
+        }
+    }
+    return ''
+}
+
+/**
+ * Builds the shell command used to restore a pi and/or SSH session in its original directory.
+ */
+export function buildResumeCommand(state?: PiResumeState, ssh?: SshResumeState): string {
+    if (ssh && Array.isArray(ssh.hops) && ssh.hops.length > 0) {
+        const lastHop = ssh.hops[ssh.hops.length - 1]
+        let inner = ''
+        if (state) {
+            const target = state.sessionFile || state.sessionId
+            const piCmd = target
+                ? `pi --session '${escapePosixSingleQuoted(target)}'`
+                : 'pi -c'
+            const remoteDir = state.cwd || lastHop.remoteCwd
+            const innerScript = remoteDir
+                ? `cd '${escapePosixSingleQuoted(remoteDir)}' 2>/dev/null; ${piCmd}; exec "\${SHELL:-/bin/bash}" -l`
+                : `${piCmd}; exec "\${SHELL:-/bin/bash}" -l`
+            inner = `exec "\${SHELL:-/bin/bash}" -lic '${escapePosixSingleQuoted(innerScript)}'`
+        } else if (lastHop.remoteCwd) {
+            inner = `cd '${escapePosixSingleQuoted(lastHop.remoteCwd)}' 2>/dev/null; exec "\${SHELL:-/bin/bash}" -l`
+        }
+        return wrapSshHopsCommand(ssh.hops, inner)
+    }
+
+    if (!state) {
+        return ''
+    }
+
     const target = state.sessionFile || state.sessionId
     const isPosix = state.cwd.startsWith('/') || !!state.sessionFile?.startsWith('/')
     if (isPosix) {
@@ -122,9 +269,24 @@ export function buildResumeCommand(state: PiResumeState): string {
 }
 
 /**
- * Builds the shell command used to launch a fresh pi session in a duplicated tab.
+ * Builds the shell command used to launch a fresh pi and/or SSH session in a duplicated tab.
  */
 export function buildLaunchCommand(req: PiLaunchRequest): string {
+    if (req.ssh && Array.isArray(req.ssh.hops) && req.ssh.hops.length > 0) {
+        const lastHop = req.ssh.hops[req.ssh.hops.length - 1]
+        let inner = ''
+        if (req.launchPi !== false) {
+            const remoteDir = req.cwd?.trim() || lastHop.remoteCwd
+            const innerScript = remoteDir
+                ? `cd '${escapePosixSingleQuoted(remoteDir)}' 2>/dev/null; pi; exec "\${SHELL:-/bin/bash}" -l`
+                : `pi; exec "\${SHELL:-/bin/bash}" -l`
+            inner = `exec "\${SHELL:-/bin/bash}" -lic '${escapePosixSingleQuoted(innerScript)}'`
+        } else if (lastHop.remoteCwd) {
+            inner = `cd '${escapePosixSingleQuoted(lastHop.remoteCwd)}' 2>/dev/null; exec "\${SHELL:-/bin/bash}" -l`
+        }
+        return wrapSshHopsCommand(req.ssh.hops, inner)
+    }
+
     const cwd = req.cwd?.trim()
     if (!cwd) {
         return 'pi\r'
@@ -148,6 +310,7 @@ function isTerminalControlReply(data: Buffer | string): boolean {
 @Injectable()
 export class PiResumeStore {
     private states = new WeakMap<BaseTabComponent, PiResumeState>()
+    private sshStates = new WeakMap<BaseTabComponent, SshResumeState>()
     private pendingDuplicateLaunches = new WeakMap<BaseTabComponent, PiLaunchRequest>()
     private logger: Logger
 
@@ -165,6 +328,57 @@ export class PiResumeStore {
 
     clear(tab: BaseTabComponent): void {
         this.states.delete(tab)
+    }
+
+    getSsh(tab: BaseTabComponent): SshResumeState | undefined {
+        return this.sshStates.get(tab)
+    }
+
+    setSsh(tab: BaseTabComponent, state: SshResumeState): void {
+        const cloned = cloneSshState(state)
+        if (cloned) {
+            this.sshStates.set(tab, cloned)
+        } else {
+            this.sshStates.delete(tab)
+        }
+    }
+
+    pushSshHop(tab: BaseTabComponent, hop: SshHopState): void {
+        const current = this.sshStates.get(tab)
+        const hops = current ? [...current.hops] : []
+        hops.push({
+            localCwd: hop.localCwd,
+            args: [...hop.args],
+            ...(hop.remoteCwd ? { remoteCwd: hop.remoteCwd } : {}),
+        })
+        this.sshStates.set(tab, { v: 1, hops })
+    }
+
+    popSshHop(tab: BaseTabComponent): void {
+        const current = this.sshStates.get(tab)
+        if (!current || current.hops.length <= 1) {
+            this.sshStates.delete(tab)
+            return
+        }
+        this.sshStates.set(tab, {
+            v: 1,
+            hops: current.hops.slice(0, -1),
+        })
+    }
+
+    clearSsh(tab: BaseTabComponent): void {
+        this.sshStates.delete(tab)
+    }
+
+    updateSshRemoteCwd(tab: BaseTabComponent, cwd: string): void {
+        const current = this.sshStates.get(tab)
+        if (!current || current.hops.length === 0) {
+            return
+        }
+        const hops = current.hops.map((hop, idx) =>
+            idx === current.hops.length - 1 ? { ...hop, remoteCwd: cwd } : hop,
+        )
+        this.sshStates.set(tab, { v: 1, hops })
     }
 
     markForDuplicateLaunch(tab: BaseTabComponent, req: PiLaunchRequest): void {
@@ -194,6 +408,11 @@ export class PiResumeStore {
                     (token as any).piResume = state
                     this.logger.debug('Saved piResume into recovery token', state)
                 }
+                const sshState = this.sshStates.get(tab)
+                if (sshState && sshState.hops.length > 0) {
+                    (token as any).sshResume = cloneSshState(sshState)
+                    this.logger.debug('Saved sshResume into recovery token', sshState)
+                }
             } else if (token && !options?.includeState) {
                 const launch = this.pendingDuplicateLaunches.get(tab)
                 if (launch) {
@@ -208,6 +427,7 @@ export class PiResumeStore {
         tabRecovery.recoverTab = async (token: RecoveryToken) => {
             const tabParams = await origRecoverTab(token)
             const piResume = (token as any)?.piResume
+            const sshResume = (token as any)?.sshResume
             const piLaunch = (token as any)?.piLaunch
             if (tabParams && piResume && typeof piResume === 'object') {
                 this.logger.info('Restoring piResume from recovery token', piResume)
@@ -215,7 +435,15 @@ export class PiResumeStore {
                     ...(tabParams.inputs ?? {}),
                     __piResume: piResume,
                 }
-            } else if (tabParams && piLaunch && typeof piLaunch === 'object') {
+            }
+            if (tabParams && sshResume && typeof sshResume === 'object') {
+                this.logger.info('Restoring sshResume from recovery token', sshResume)
+                tabParams.inputs = {
+                    ...(tabParams.inputs ?? {}),
+                    __sshResume: sshResume,
+                }
+            }
+            if (tabParams && piLaunch && typeof piLaunch === 'object') {
                 this.logger.info('Restoring piLaunch from duplicate token', piLaunch)
                 tabParams.inputs = {
                     ...(tabParams.inputs ?? {}),
@@ -277,19 +505,43 @@ export class PiResumeTerminalDecorator extends TerminalDecorator {
             cleanup.oscRegistered = true
 
             const handleOsc = (data: string, isTitleOsc: boolean): boolean => {
-                if (isTitleOsc && !data.startsWith(OSC_TITLE_PREFIX)) {
+                const isCompanionTitleOsc =
+                    data.startsWith(OSC_TITLE_PREFIX) || data.startsWith(SSH_OSC_TITLE_PREFIX)
+                if (isTitleOsc && !isCompanionTitleOsc) {
                     return false
                 }
                 const parsed = parseOscPayload(data)
                 if (!parsed) {
-                    return isTitleOsc && data.startsWith(OSC_TITLE_PREFIX)
+                    return isTitleOsc && isCompanionTitleOsc
                 }
-                if (parsed.action === 'start') {
-                    this.store.set(terminal, parsed.state)
-                    this.logger.info('Captured pi session state via OSC', parsed.state)
-                } else {
-                    this.store.clear(terminal)
-                    this.logger.info('Cleared pi session state via OSC')
+                switch (parsed.action) {
+                    case 'start':
+                        this.store.set(terminal, parsed.state)
+                        this.logger.info('Captured pi session state via OSC', parsed.state)
+                        break
+                    case 'clear':
+                        this.store.clear(terminal)
+                        this.logger.info('Cleared pi session state via OSC')
+                        break
+                    case 'ssh_push':
+                        this.store.clear(terminal)
+                        this.store.pushSshHop(terminal, parsed.hop)
+                        this.logger.info('Captured SSH hop via OSC', parsed.hop)
+                        break
+                    case 'ssh_pop':
+                        this.store.clear(terminal)
+                        this.store.popSshHop(terminal)
+                        this.logger.info('Popped SSH hop via OSC')
+                        break
+                    case 'ssh_clear':
+                        this.store.clear(terminal)
+                        this.store.clearSsh(terminal)
+                        this.logger.info('Cleared SSH state via OSC')
+                        break
+                    case 'ssh_cwd':
+                        this.store.updateSshRemoteCwd(terminal, parsed.cwd)
+                        this.logger.debug('Updated SSH remote cwd via OSC', parsed.cwd)
+                        break
                 }
                 ;(terminal as any).recoveryStateChangedHint?.next()
                 return true
@@ -316,19 +568,34 @@ export class PiResumeTerminalDecorator extends TerminalDecorator {
             terminal.frontendReady$.subscribe(() => registerOsc()),
         )
 
-        // Part B: Auto-resume on recovered tab, or auto-launch pi on duplicated tab.
+        // Part B: Auto-resume on recovered tab, or auto-launch pi/ssh on duplicated tab.
         const pendingResume: PiResumeState | undefined = (terminal as any).__piResume
         delete (terminal as any).__piResume
+        const pendingSsh: SshResumeState | undefined = (terminal as any).__sshResume
+        delete (terminal as any).__sshResume
         const pendingLaunch: PiLaunchRequest | undefined = (terminal as any).__piLaunch
         delete (terminal as any).__piLaunch
 
-        if (pendingResume && this.config.store?.piCompanion?.autoResume !== false) {
-            // Preserve state immediately in case Tabby is terminated again before pi emits OSC.
-            this.store.set(terminal, pendingResume)
-            this.logger.info('Scheduled pi auto-resume for recovered tab', pendingResume)
-            this.scheduleCommand(terminal, buildResumeCommand(pendingResume), cleanup, 'auto-resume')
+        const hasValidSsh = !!(pendingSsh && Array.isArray(pendingSsh.hops) && pendingSsh.hops.length > 0)
+
+        if ((pendingResume || hasValidSsh) && this.config.store?.piCompanion?.autoResume !== false) {
+            // Preserve state immediately in case Tabby is terminated again before OSC arrives.
+            if (pendingResume) {
+                this.store.set(terminal, pendingResume)
+            }
+            if (hasValidSsh && pendingSsh) {
+                this.store.setSsh(terminal, pendingSsh)
+            }
+            const cmd = buildResumeCommand(pendingResume, hasValidSsh ? pendingSsh : undefined)
+            if (cmd) {
+                this.logger.info('Scheduled auto-resume for recovered tab', { pendingResume, pendingSsh })
+                this.scheduleCommand(terminal, cmd, cleanup, 'auto-resume')
+            }
         } else if (pendingLaunch) {
-            this.logger.info('Scheduled pi launch for duplicated tab', pendingLaunch)
+            if (pendingLaunch.ssh && Array.isArray(pendingLaunch.ssh.hops) && pendingLaunch.ssh.hops.length > 0) {
+                this.store.setSsh(terminal, pendingLaunch.ssh)
+            }
+            this.logger.info('Scheduled launch for duplicated tab', pendingLaunch)
             this.scheduleCommand(terminal, buildLaunchCommand(pendingLaunch), cleanup, 'duplicate-with-pi')
         }
     }

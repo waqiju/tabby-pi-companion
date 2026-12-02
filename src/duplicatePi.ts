@@ -7,7 +7,7 @@ import {
     TabContextMenuItemProvider,
 } from 'tabby-core'
 import { BaseTerminalTabComponent } from 'tabby-terminal'
-import { PiResumeStore } from './resume'
+import { cloneSshState, PiLaunchRequest, PiResumeStore } from './resume'
 
 export const DUPLICATE_SMART_HOTKEY_ID = 'duplicate-tab-smart'
 const PATCHED_MENU_FLAG = Symbol('piCompanionDuplicateMenuPatched')
@@ -34,9 +34,24 @@ function getFocusedTerminalTab(tab: BaseTabComponent | null | undefined): BaseTe
     return isTerminalTab(tab) ? tab : null
 }
 
+async function duplicateWithLaunchRequest(
+    app: AppService,
+    store: PiResumeStore,
+    tab: BaseTabComponent,
+    sourceTerminal: BaseTerminalTabComponent<any>,
+    req: PiLaunchRequest,
+): Promise<BaseTabComponent | null> {
+    store.markForDuplicateLaunch(sourceTerminal, req)
+    try {
+        return await app.duplicateTab(tab)
+    } finally {
+        store.clearDuplicateLaunch(sourceTerminal)
+    }
+}
+
 /**
  * Duplicates the given tab and launches a fresh `pi` session in the new terminal,
- * changing into the source terminal's recorded `pi` working directory if available.
+ * preserving any active SSH hops and changing into the recorded `pi` working directory.
  */
 export async function duplicateTabWithPi(
     app: AppService,
@@ -48,17 +63,39 @@ export async function duplicateTabWithPi(
         return null
     }
     const cwd = store.get(sourceTerminal)?.cwd
-    store.markForDuplicateLaunch(sourceTerminal, cwd ? { cwd } : {})
-    try {
-        return await app.duplicateTab(tab)
-    } finally {
-        store.clearDuplicateLaunch(sourceTerminal)
-    }
+    const ssh = cloneSshState(store.getSsh(sourceTerminal))
+    return duplicateWithLaunchRequest(app, store, tab, sourceTerminal, {
+        ...(cwd ? { cwd } : {}),
+        ...(ssh ? { ssh } : {}),
+        launchPi: true,
+    })
 }
 
 /**
- * Duplicates the active tab with a fresh `pi` session if its focused terminal
- * currently runs `pi`, or performs a regular tab duplicate otherwise.
+ * Duplicates the given tab and reconnects its active SSH hop stack to the recorded remote cwd.
+ */
+export async function duplicateTabWithSsh(
+    app: AppService,
+    store: PiResumeStore,
+    tab: BaseTabComponent,
+): Promise<BaseTabComponent | null> {
+    const sourceTerminal = getFocusedTerminalTab(tab)
+    if (!sourceTerminal) {
+        return null
+    }
+    const ssh = cloneSshState(store.getSsh(sourceTerminal))
+    if (!ssh) {
+        return app.duplicateTab(tab)
+    }
+    return duplicateWithLaunchRequest(app, store, tab, sourceTerminal, {
+        ssh,
+        launchPi: false,
+    })
+}
+
+/**
+ * Duplicates the active tab with a fresh `pi` session (or active SSH connection)
+ * if its focused terminal is running `pi` or `ssh`, or performs a regular duplicate otherwise.
  */
 export async function duplicateTabSmart(
     app: AppService,
@@ -71,6 +108,9 @@ export async function duplicateTabSmart(
     const focusedTerminal = getFocusedTerminalTab(activeTab)
     if (focusedTerminal && store.get(focusedTerminal)) {
         return duplicateTabWithPi(app, store, activeTab)
+    }
+    if (focusedTerminal && store.getSsh(focusedTerminal)?.hops.length) {
+        return duplicateTabWithSsh(app, store, activeTab)
     }
     return app.duplicateTab(activeTab)
 }
@@ -100,17 +140,27 @@ export function patchDuplicateContextMenu(
         }
 
         const focusedTerminal = getFocusedTerminalTab(tab)
-        if (!focusedTerminal || !store.get(focusedTerminal)) {
+        const hasPi = !!(focusedTerminal && store.get(focusedTerminal))
+        const hasSsh = !!(focusedTerminal && store.getSsh(focusedTerminal)?.hops.length)
+        if (!hasPi && !hasSsh) {
             return items
         }
 
-        const piItem: MenuItemOptions = {
-            label: 'Duplicate with pi',
-            commandLabel: 'Duplicate tab with pi',
-            click: () => {
-                void duplicateTabWithPi(app, store, tab)
-            },
-        }
+        const smartItem: MenuItemOptions = hasPi
+            ? {
+                  label: 'Duplicate with pi',
+                  commandLabel: 'Duplicate tab with pi',
+                  click: () => {
+                      void duplicateTabWithPi(app, store, tab)
+                  },
+              }
+            : {
+                  label: 'Duplicate SSH',
+                  commandLabel: 'Duplicate SSH tab',
+                  click: () => {
+                      void duplicateTabWithSsh(app, store, tab)
+                  },
+              }
 
         const translate = (commonMenu as any).translate
         const dupLabel = typeof translate?.instant === 'function' ? translate.instant('Duplicate') : undefined
@@ -124,7 +174,7 @@ export function patchDuplicateContextMenu(
         )
         const insertIdx = dupIdx >= 0 ? dupIdx + 1 : Math.min(2, items.length)
         const result = items.slice()
-        result.splice(insertIdx, 0, piItem)
+        result.splice(insertIdx, 0, smartItem)
         return result
     }
 }
