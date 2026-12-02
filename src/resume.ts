@@ -165,7 +165,7 @@ export class PiResumeStore {
                 const state = this.states.get(tab)
                 if (state) {
                     (token as any).piResume = state
-                    this.logger.info('Saved piResume into recovery token', state)
+                    this.logger.debug('Saved piResume into recovery token', state)
                 }
             }
             return token
