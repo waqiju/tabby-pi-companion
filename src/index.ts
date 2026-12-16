@@ -9,6 +9,7 @@ import {
     HotkeyProvider,
     HotkeysService,
     LogService,
+    PlatformService,
     TabRecoveryService,
 } from 'tabby-core'
 import { TerminalDecorator } from 'tabby-terminal'
@@ -18,6 +19,7 @@ import {
     duplicateTabSmart,
     patchDuplicateContextMenu,
 } from './duplicatePi'
+import { patchWindowsFileLinks } from './fileLinks'
 import { patchWindowsPasteNewlines } from './pasteNewlines'
 import { patchLocalPtySpawn } from './ptyEnv'
 import { PiResumeStore, PiResumeTerminalDecorator } from './resume'
@@ -33,6 +35,7 @@ export class PiCompanionConfigProvider extends ConfigProvider {
         piCompanion: {
             autoResume: true,
             normalizePasteNewlines: true,
+            fixWindowsFileLinks: true,
         },
     }
 }
@@ -56,6 +59,7 @@ export class PiCompanionHotkeyProvider extends HotkeyProvider {
 @Injectable()
 export class PiCompanionService implements OnDestroy {
     private destroyed$ = new Subject<void>()
+    private restoreFileLinks: () => void
 
     constructor(
         private app: AppService,
@@ -63,10 +67,12 @@ export class PiCompanionService implements OnDestroy {
         tabRecovery: TabRecoveryService,
         store: PiResumeStore,
         hostApp: HostAppService,
+        platform: PlatformService,
         config: ConfigService,
         injector: Injector,
         log: LogService,
     ) {
+        this.restoreFileLinks = patchWindowsFileLinks(platform, () => config.store.piCompanion?.fixWindowsFileLinks !== false)
         patchWindowsPasteNewlines(hostApp, config)
         patchLocalPtySpawn(injector, hostApp, config, log)
         store.patchTabRecovery(tabRecovery)
@@ -83,6 +89,7 @@ export class PiCompanionService implements OnDestroy {
     }
 
     ngOnDestroy(): void {
+        this.restoreFileLinks()
         this.destroyed$.next()
         this.destroyed$.complete()
     }

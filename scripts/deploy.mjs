@@ -1,13 +1,28 @@
 import fs from 'node:fs'
+import os from 'node:os'
+import { execFileSync } from 'node:child_process'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const projectRoot = path.resolve(__dirname, '..')
 
-const pluginsRoot =
-  process.env.TABBY_PLUGINS_DIR ||
-  '/mnt/c/Users/qianjun/AppData/Roaming/tabby/plugins'
+function defaultPluginsRoot() {
+  if (process.platform === 'win32' && process.env.APPDATA) {
+    return path.join(process.env.APPDATA, 'tabby', 'plugins')
+  }
+  if (process.platform === 'linux' && /microsoft/i.test(os.release())) {
+    const appData = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      '[Console]::OutputEncoding = [Text.Encoding]::UTF8; $env:APPDATA'], { encoding: 'utf8' }).trim()
+    if (path.win32.isAbsolute(appData)) {
+      const root = execFileSync('wslpath', ['-u', appData], { encoding: 'utf8' }).trim()
+      if (path.isAbsolute(root)) return path.join(root, 'tabby', 'plugins')
+    }
+  }
+  throw new Error('Cannot locate Tabby plugins. Set TABBY_PLUGINS_DIR explicitly.')
+}
+
+const pluginsRoot = process.env.TABBY_PLUGINS_DIR || defaultPluginsRoot()
 
 const pkg = JSON.parse(fs.readFileSync(path.join(projectRoot, 'package.json'), 'utf8'))
 const targetDir = path.join(pluginsRoot, 'node_modules', pkg.name)
@@ -59,7 +74,7 @@ console.log(`Deployed ${pkg.name}@${pkg.version} -> ${targetDir}`)
 // Deploy bundled pi extension to ~/.pi/agent/extensions/tabby-resume.ts
 const piExtensionsDir =
   process.env.PI_EXTENSIONS_DIR ||
-  '/home/adam/.pi/agent/extensions'
+  path.join(os.homedir(), '.pi', 'agent', 'extensions')
 const srcExtension = path.join(projectRoot, 'pi-extension', 'tabby-resume.ts')
 const dstExtension = path.join(piExtensionsDir, 'tabby-resume.ts')
 

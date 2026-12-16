@@ -17,6 +17,7 @@ Companion plugin for [Tabby Terminal](https://tabby.sh/) and the `pi` coding age
 - **Send Ctrl+Enter (`CSI 13;5u`)** (`Ctrl-Enter` by default):
   - Forwards `Ctrl+Enter` as `\x1b[13;5u` (Kitty keyboard protocol) to the focused terminal pane, enabling multiline vs. submit distinction in `pi` TUI extensions (e.g., `smart-enter`).
   - Customizable or removable anytime in **Settings → Hotkeys → Send Ctrl+Enter (CSI 13;5u)**.
+- **Windows file links**: Opens drive-letter `file:` links (including mapped drives) using the decoded path after confirmation. This fixes UTF-8 names like `补救++.l3.md` in OSC 8 links over SSH. Applies to all tabs independently of auto-resume. No Tabby installation files or remote plugins need modification.
 - **Normalize Windows Paste Newlines**:
   - Converts bare LF (`\n`) in clipboard text to CRLF (`\r\n`) on Windows before Tabby's paste handler converts `\r\n` to `\r`.
   - Prevents bare `\n` from Linux/WSL tools (e.g., `pi-session-manager` Ctrl+Y) or Electron apps (e.g., Feishu) from reaching Windows ConPTY, which otherwise translates `0x0A` into Ctrl+Enter Kitty sequences (`[13;5u[57442;1:3u`).
@@ -40,15 +41,19 @@ In Tabby's config (`config.yaml`):
 piCompanion:
   autoResume: true # set to false to disable auto-resume while keeping Ctrl+Enter
   normalizePasteNewlines: true # set to false to disable Windows bare-LF paste normalization
+  fixWindowsFileLinks: true # set to false to use Tabby's original file URL handler
 ```
 
 ## Development & Deployment
 
 ```bash
 npm install --legacy-peer-deps
+npm test # Node 22.6+
 npm run deploy
 ```
 
 `npm run deploy` builds `dist/index.js`, deploys the Tabby plugin (`package.json` + `dist/`) into `%APPDATA%\tabby\plugins\node_modules\tabby-pi-companion`, and copies `pi-extension/tabby-resume.ts` into `~/.pi/agent/extensions/tabby-resume.ts`.
+
+Windows and WSL use the current Windows user's `%APPDATA%`. Under WSL, `powershell.exe` and `wslpath` must be available. Set `TABBY_PLUGINS_DIR` to override discovery (required on other systems). `PI_EXTENSIONS_DIR` overrides the extension directory, which defaults to the deploying user's `~/.pi/agent/extensions`. The SSH integration script is also copied to its parent directory.
 
 Restart Tabby (and `/reload` or restart `pi`) after deploying to load changes.
